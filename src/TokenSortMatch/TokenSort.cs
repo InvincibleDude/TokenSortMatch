@@ -33,7 +33,7 @@ public static class TokenSort
 		return table;
 	}
 
-	[ThreadStatic] static Normalizer? _normalizer;
+	[ThreadStatic] static PairScratch? _pairScratch;
 
 	/// <summary>
 	/// Token-sort normalization: lowercase letters/digits, everything else to spaces,
@@ -43,7 +43,7 @@ public static class TokenSort
 	public static string Normalize(string s)
 	{
 		ArgumentNullException.ThrowIfNull(s);
-		var n = _normalizer ??= new Normalizer();
+		var n = (_pairScratch ??= new PairScratch()).NormA;
 		var len = n.Normalize(s);
 		return len == 0 ? string.Empty : new string(n.Buffer, 0, len);
 	}
@@ -55,18 +55,52 @@ public static class TokenSort
 	/// <exception cref="ArgumentNullException">Either argument is null.</exception>
 	public static int Ratio(string a, string b)
 	{
-		var an = Normalize(a);
-		var bn = Normalize(b);
-		return IndelScore(an, bn);
+		ArgumentNullException.ThrowIfNull(a);
+		ArgumentNullException.ThrowIfNull(b);
+		var scratch = _pairScratch ??= new PairScratch();
+		var lenA = scratch.NormA.Normalize(a);
+		var lenB = scratch.NormB.Normalize(b);
+		if (lenA == 0 || lenB == 0) return 0;
+		return IndelScore(
+			scratch.NormA.Buffer.AsSpan(0, lenA),
+			scratch.NormB.Buffer.AsSpan(0, lenB),
+			scratch);
 	}
 
-	internal static int IndelScore(ReadOnlySpan<char> a, ReadOnlySpan<char> b)
+	internal static int IndelScore(ReadOnlySpan<char> a, ReadOnlySpan<char> b, PairScratch scratch)
 	{
 		if (a.Length == 0 || b.Length == 0) return 0;
+		var origLenA = a.Length;
+		var origLenB = b.Length;
+
+		// Common prefix and suffix do not affect LCS/indel distance; stripping them often
+		// drops multi-block strings into LcsSingle or finishes immediately.
+		var prefix = a.CommonPrefixLength(b);
+		if (prefix == origLenA && prefix == origLenB) return 100;
+		a = a[prefix..];
+		b = b[prefix..];
+		var suffix = 0;
+		var maxSuffix = Math.Min(a.Length, b.Length);
+		if (maxSuffix > 0)
+		{
+			ref var aEnd = ref Unsafe.Add(ref MemoryMarshal.GetReference(a), a.Length - 1);
+			ref var bEnd = ref Unsafe.Add(ref MemoryMarshal.GetReference(b), b.Length - 1);
+			while (suffix < maxSuffix && Unsafe.Subtract(ref aEnd, suffix) == Unsafe.Subtract(ref bEnd, suffix))
+				suffix++;
+			if (suffix > 0)
+			{
+				a = a[..^suffix];
+				b = b[..^suffix];
+			}
+		}
+		var affix = prefix + suffix;
+		if (a.Length == 0 || b.Length == 0)
+			return ScoreFromLcs(origLenA, origLenB, affix);
+
 		var pat = a.Length <= b.Length ? a : b;
 		var txt = a.Length <= b.Length ? b : a;
-		var lcs = pat.Length <= 64 ? LcsSingle(pat, txt) : LcsMulti(pat, txt);
-		return ScoreFromLcs(a.Length, b.Length, lcs);
+		var lcs = affix + (pat.Length <= 64 ? LcsSingle(pat, txt) : LcsMulti(pat, txt, scratch));
+		return ScoreFromLcs(origLenA, origLenB, lcs);
 	}
 
 	/// <summary>
@@ -76,6 +110,7 @@ public static class TokenSort
 	/// FuzzySharp package computes <c>(lensum - dist) / lensum</c>, which rounds a few exact
 	/// .5 scores differently.
 	/// </summary>
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	internal static int ScoreFromLcs(int l1, int l2, int lcs)
 	{
 		var dist = l1 + l2 - 2 * lcs;
@@ -87,77 +122,441 @@ public static class TokenSort
 	/// Uses the same expression as <see cref="ScoreFromLcs"/>, so it is never below an
 	/// attainable score.
 	/// </summary>
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	internal static int UpperBoundScore(int l1, int l2)
 	{
 		var minDist = l1 >= l2 ? l1 - l2 : l2 - l1;
 		return (int)Math.Round(100 * (1 - minDist / (double)(l1 + l2)));
 	}
 
-	// Bit-parallel LCS (Hyyrö 2004), pattern <= 64 chars.
+	/// <summary>
+	/// Exact inclusive length interval <c>[MinL2, MaxL2]</c> of item lengths whose
+	/// <see cref="UpperBoundScore"/> against <paramref name="l1"/> strictly exceeds
+	/// <paramref name="b"/>. Because <see cref="UpperBoundScore"/> is unimodal and monotonic
+	/// on each side of <paramref name="l1"/>, every length outside this interval is guaranteed
+	/// unable to beat <paramref name="b"/>.
+	/// </summary>
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	internal static (int MinL2, int MaxL2) ValidLengthRange(int l1, int b)
+	{
+		if (b < 0) return (1, int.MaxValue);
+		if (b >= 100) return (int.MaxValue, -1);
+		var twoB1 = 2 * b + 1;
+		var comp = 399 - 2 * b;
+		var minL2 = (int)(((long)twoB1 * l1) / comp);
+		if (minL2 < 1) minL2 = 1;
+		while (minL2 < l1 && UpperBoundScore(l1, minL2) <= b) minL2++;
+		while (minL2 > 1 && UpperBoundScore(l1, minL2 - 1) > b) minL2--;
+		var maxCap = int.MaxValue - l1;
+		var maxL2Long = ((long)comp * l1) / twoB1;
+		var maxL2 = maxL2Long >= maxCap ? maxCap : (int)maxL2Long;
+		if (maxL2 < l1) maxL2 = l1;
+		while (maxL2 < maxCap && UpperBoundScore(l1, maxL2 + 1) > b) maxL2++;
+		while (maxL2 > l1 && UpperBoundScore(l1, maxL2) <= b) maxL2--;
+		return (minL2, maxL2);
+	}
+
+	// Bit-parallel LCS (Hyyrö 2004), pattern <= 64 chars. Uses a stack-allocated 128-slot
+	// open-addressed table (load factor <= 0.5; normalized chars are never '\0').
 	static int LcsSingle(ReadOnlySpan<char> pat, ReadOnlySpan<char> txt)
 	{
-		var peq = new Dictionary<char, ulong>(pat.Length);
+		const int TableMask = 127;
+		Span<char> keys = stackalloc char[128];
+		keys.Clear();
+		Span<ulong> vals = stackalloc ulong[128];
+		ref var k0 = ref MemoryMarshal.GetReference(keys);
+		ref var v0 = ref MemoryMarshal.GetReference(vals);
+		ref var pat0 = ref MemoryMarshal.GetReference(pat);
 		for (var j = 0; j < pat.Length; j++)
 		{
-			peq.TryGetValue(pat[j], out var m);
-			peq[pat[j]] = m | (1UL << j);
+			var c = Unsafe.Add(ref pat0, j);
+			var h = (int)(((uint)c * 2654435769u) >> 25);
+			while (true)
+			{
+				var kc = Unsafe.Add(ref k0, h);
+				if (kc == c)
+				{
+					Unsafe.Add(ref v0, h) |= 1UL << j;
+					break;
+				}
+				if (kc == '\0')
+				{
+					Unsafe.Add(ref k0, h) = c;
+					Unsafe.Add(ref v0, h) = 1UL << j;
+					break;
+				}
+				h = (h + 1) & TableMask;
+			}
 		}
 		var mask = pat.Length == 64 ? ulong.MaxValue : (1UL << pat.Length) - 1;
 		var s = mask;
-		foreach (var c in txt)
+		ref var txt0 = ref MemoryMarshal.GetReference(txt);
+		for (var i = 0; i < txt.Length; i++)
 		{
-			peq.TryGetValue(c, out var m);
+			var c = Unsafe.Add(ref txt0, i);
+			var h = (int)(((uint)c * 2654435769u) >> 25);
+			ulong m;
+			while (true)
+			{
+				var kc = Unsafe.Add(ref k0, h);
+				if (kc == c) { m = Unsafe.Add(ref v0, h); break; }
+				if (kc == '\0') goto NextChar;
+				h = (h + 1) & TableMask;
+			}
 			var u = s & m;
 			unchecked { s = (s + u) | (s - u); }
+		NextChar:;
 		}
 		return BitOperations.PopCount(~s & mask);
 	}
 
-	// Multi-block bit-parallel LCS for patterns longer than 64 chars.
-	static int LcsMulti(ReadOnlySpan<char> pat, ReadOnlySpan<char> txt)
+	// Multi-block bit-parallel LCS for patterns longer than 64 chars, allocation-free after
+	// warm-up using scratch buffers.
+	static int LcsMulti(ReadOnlySpan<char> pat, ReadOnlySpan<char> txt, PairScratch scratch)
 	{
 		var blocks = (pat.Length + 63) >> 6;
-		var peq = new Dictionary<char, ulong[]>();
+		// Power-of-two table at least 2x pattern length (capped at 131072, > 2x BMP size).
+		var minSlots = pat.Length >= 65536 ? 131072 : Math.Max(64, pat.Length * 2);
+		var tableSize = (int)BitOperations.RoundUpToPowerOf2((uint)minSlots);
+		var shift = 32 - BitOperations.TrailingZeroCount((uint)tableSize);
+		var tableMask = tableSize - 1;
+		scratch.EnsureHash(tableSize);
+		scratch.EnsureState(blocks);
+		var keys = scratch.Keys;
+		var rows = scratch.Rows;
+		keys.AsSpan(0, tableSize).Clear();
+		ref var k0 = ref MemoryMarshal.GetArrayDataReference(keys);
+		ref var r0 = ref MemoryMarshal.GetArrayDataReference(rows);
+		ref var pat0 = ref MemoryMarshal.GetReference(pat);
+
+		// Single pass over pat: assign each distinct char a contiguous row offset (row * blocks)
+		// and populate its bitmask directly, growing and zeroing rows lazily as distinct chars appear.
+		var peq = scratch.Peq;
+		ref var peq0 = ref MemoryMarshal.GetArrayDataReference(peq);
+		var nextRowOff = 0;
 		for (var j = 0; j < pat.Length; j++)
 		{
-			if (!peq.TryGetValue(pat[j], out var m))
-				peq[pat[j]] = m = new ulong[blocks];
-			m[j >> 6] |= 1UL << (j & 63);
-		}
-		var lastMask = LastBlockMask(pat.Length);
-		var s = new ulong[blocks];
-		s.AsSpan().Fill(ulong.MaxValue);
-		s[blocks - 1] = lastMask;
-		foreach (var c in txt)
-		{
-			peq.TryGetValue(c, out var row);
-			ulong carry = 0;
-			for (var k = 0; k < blocks; k++)
+			var c = Unsafe.Add(ref pat0, j);
+			var h = (int)(((uint)c * 2654435769u) >> shift);
+			int rowOff;
+			while (true)
 			{
-				var sk = s[k];
-				var u = row is null ? 0 : sk & row[k];
-				unchecked
+				var kc = Unsafe.Add(ref k0, h);
+				if (kc == c) { rowOff = Unsafe.Add(ref r0, h); break; }
+				if (kc == '\0')
 				{
-					// Only the addition carries across blocks: u is a bitwise subset of sk,
-					// so sk - u never borrows.
-					var t = sk + u;
-					var c1 = t < sk ? 1UL : 0UL;
-					var sum = t + carry;
-					var c2 = sum < t ? 1UL : 0UL;
-					carry = c1 | c2;
-					s[k] = sum | (sk - u);
+					rowOff = nextRowOff;
+					nextRowOff = checked(rowOff + blocks);
+					if (nextRowOff > peq.Length)
+					{
+						peq = scratch.GrowPeq(nextRowOff);
+						peq0 = ref MemoryMarshal.GetArrayDataReference(peq);
+					}
+					Unsafe.Add(ref k0, h) = c;
+					Unsafe.Add(ref r0, h) = rowOff;
+					for (var k = 0; k < blocks; k++)
+						Unsafe.Add(ref peq0, rowOff + k) = 0;
+					break;
 				}
+				h = (h + 1) & tableMask;
+			}
+			Unsafe.Add(ref peq0, rowOff + (j >> 6)) |= 1UL << (j & 63);
+		}
+
+		var lastMask = LastBlockMask(pat.Length);
+		ref var txt0 = ref MemoryMarshal.GetReference(txt);
+		switch (blocks)
+		{
+			case 2:
+			{
+				var s0 = ulong.MaxValue;
+				var s1 = lastMask;
+				for (var i = 0; i < txt.Length; i++)
+				{
+					var c = Unsafe.Add(ref txt0, i);
+					var h = (int)(((uint)c * 2654435769u) >> shift);
+					int rowOff;
+					while (true)
+					{
+						var kc = Unsafe.Add(ref k0, h);
+						if (kc == c) { rowOff = Unsafe.Add(ref r0, h); break; }
+						if (kc == '\0') goto Next2;
+						h = (h + 1) & tableMask;
+					}
+					ref var row0 = ref Unsafe.Add(ref peq0, rowOff);
+					StepFirst(ref s0, row0, out var carry);
+					StepLast(ref s1, Unsafe.Add(ref row0, 1), carry);
+				Next2:;
+				}
+				return BitOperations.PopCount(~s0) + BitOperations.PopCount(~s1 & lastMask);
+			}
+			case 3:
+			{
+				var s0 = ulong.MaxValue;
+				var s1 = ulong.MaxValue;
+				var s2 = lastMask;
+				for (var i = 0; i < txt.Length; i++)
+				{
+					var c = Unsafe.Add(ref txt0, i);
+					var h = (int)(((uint)c * 2654435769u) >> shift);
+					int rowOff;
+					while (true)
+					{
+						var kc = Unsafe.Add(ref k0, h);
+						if (kc == c) { rowOff = Unsafe.Add(ref r0, h); break; }
+						if (kc == '\0') goto Next3;
+						h = (h + 1) & tableMask;
+					}
+					ref var row0 = ref Unsafe.Add(ref peq0, rowOff);
+					StepFirst(ref s0, row0, out var carry);
+					StepMid(ref s1, Unsafe.Add(ref row0, 1), ref carry);
+					StepLast(ref s2, Unsafe.Add(ref row0, 2), carry);
+				Next3:;
+				}
+				return BitOperations.PopCount(~s0) + BitOperations.PopCount(~s1)
+					+ BitOperations.PopCount(~s2 & lastMask);
+			}
+			case 4:
+			{
+				var s0 = ulong.MaxValue;
+				var s1 = ulong.MaxValue;
+				var s2 = ulong.MaxValue;
+				var s3 = lastMask;
+				for (var i = 0; i < txt.Length; i++)
+				{
+					var c = Unsafe.Add(ref txt0, i);
+					var h = (int)(((uint)c * 2654435769u) >> shift);
+					int rowOff;
+					while (true)
+					{
+						var kc = Unsafe.Add(ref k0, h);
+						if (kc == c) { rowOff = Unsafe.Add(ref r0, h); break; }
+						if (kc == '\0') goto Next4;
+						h = (h + 1) & tableMask;
+					}
+					ref var row0 = ref Unsafe.Add(ref peq0, rowOff);
+					StepFirst(ref s0, row0, out var carry);
+					StepMid(ref s1, Unsafe.Add(ref row0, 1), ref carry);
+					StepMid(ref s2, Unsafe.Add(ref row0, 2), ref carry);
+					StepLast(ref s3, Unsafe.Add(ref row0, 3), carry);
+				Next4:;
+				}
+				return BitOperations.PopCount(~s0) + BitOperations.PopCount(~s1)
+					+ BitOperations.PopCount(~s2) + BitOperations.PopCount(~s3 & lastMask);
+			}
+			case 5:
+			{
+				var s0 = ulong.MaxValue;
+				var s1 = ulong.MaxValue;
+				var s2 = ulong.MaxValue;
+				var s3 = ulong.MaxValue;
+				var s4 = lastMask;
+				for (var i = 0; i < txt.Length; i++)
+				{
+					var c = Unsafe.Add(ref txt0, i);
+					var h = (int)(((uint)c * 2654435769u) >> shift);
+					int rowOff;
+					while (true)
+					{
+						var kc = Unsafe.Add(ref k0, h);
+						if (kc == c) { rowOff = Unsafe.Add(ref r0, h); break; }
+						if (kc == '\0') goto Next5;
+						h = (h + 1) & tableMask;
+					}
+					ref var row0 = ref Unsafe.Add(ref peq0, rowOff);
+					StepFirst(ref s0, row0, out var carry);
+					StepMid(ref s1, Unsafe.Add(ref row0, 1), ref carry);
+					StepMid(ref s2, Unsafe.Add(ref row0, 2), ref carry);
+					StepMid(ref s3, Unsafe.Add(ref row0, 3), ref carry);
+					StepLast(ref s4, Unsafe.Add(ref row0, 4), carry);
+				Next5:;
+				}
+				return BitOperations.PopCount(~s0) + BitOperations.PopCount(~s1)
+					+ BitOperations.PopCount(~s2) + BitOperations.PopCount(~s3)
+					+ BitOperations.PopCount(~s4 & lastMask);
+			}
+			case 6:
+			{
+				var s0 = ulong.MaxValue;
+				var s1 = ulong.MaxValue;
+				var s2 = ulong.MaxValue;
+				var s3 = ulong.MaxValue;
+				var s4 = ulong.MaxValue;
+				var s5 = lastMask;
+				for (var i = 0; i < txt.Length; i++)
+				{
+					var c = Unsafe.Add(ref txt0, i);
+					var h = (int)(((uint)c * 2654435769u) >> shift);
+					int rowOff;
+					while (true)
+					{
+						var kc = Unsafe.Add(ref k0, h);
+						if (kc == c) { rowOff = Unsafe.Add(ref r0, h); break; }
+						if (kc == '\0') goto Next6;
+						h = (h + 1) & tableMask;
+					}
+					ref var row0 = ref Unsafe.Add(ref peq0, rowOff);
+					StepFirst(ref s0, row0, out var carry);
+					StepMid(ref s1, Unsafe.Add(ref row0, 1), ref carry);
+					StepMid(ref s2, Unsafe.Add(ref row0, 2), ref carry);
+					StepMid(ref s3, Unsafe.Add(ref row0, 3), ref carry);
+					StepMid(ref s4, Unsafe.Add(ref row0, 4), ref carry);
+					StepLast(ref s5, Unsafe.Add(ref row0, 5), carry);
+				Next6:;
+				}
+				return BitOperations.PopCount(~s0) + BitOperations.PopCount(~s1)
+					+ BitOperations.PopCount(~s2) + BitOperations.PopCount(~s3)
+					+ BitOperations.PopCount(~s4) + BitOperations.PopCount(~s5 & lastMask);
+			}
+			case 7:
+			{
+				var s0 = ulong.MaxValue;
+				var s1 = ulong.MaxValue;
+				var s2 = ulong.MaxValue;
+				var s3 = ulong.MaxValue;
+				var s4 = ulong.MaxValue;
+				var s5 = ulong.MaxValue;
+				var s6 = lastMask;
+				for (var i = 0; i < txt.Length; i++)
+				{
+					var c = Unsafe.Add(ref txt0, i);
+					var h = (int)(((uint)c * 2654435769u) >> shift);
+					int rowOff;
+					while (true)
+					{
+						var kc = Unsafe.Add(ref k0, h);
+						if (kc == c) { rowOff = Unsafe.Add(ref r0, h); break; }
+						if (kc == '\0') goto Next7;
+						h = (h + 1) & tableMask;
+					}
+					ref var row0 = ref Unsafe.Add(ref peq0, rowOff);
+					StepFirst(ref s0, row0, out var carry);
+					StepMid(ref s1, Unsafe.Add(ref row0, 1), ref carry);
+					StepMid(ref s2, Unsafe.Add(ref row0, 2), ref carry);
+					StepMid(ref s3, Unsafe.Add(ref row0, 3), ref carry);
+					StepMid(ref s4, Unsafe.Add(ref row0, 4), ref carry);
+					StepMid(ref s5, Unsafe.Add(ref row0, 5), ref carry);
+					StepLast(ref s6, Unsafe.Add(ref row0, 6), carry);
+				Next7:;
+				}
+				return BitOperations.PopCount(~s0) + BitOperations.PopCount(~s1)
+					+ BitOperations.PopCount(~s2) + BitOperations.PopCount(~s3)
+					+ BitOperations.PopCount(~s4) + BitOperations.PopCount(~s5)
+					+ BitOperations.PopCount(~s6 & lastMask);
+			}
+			case 8:
+			{
+				var s0 = ulong.MaxValue;
+				var s1 = ulong.MaxValue;
+				var s2 = ulong.MaxValue;
+				var s3 = ulong.MaxValue;
+				var s4 = ulong.MaxValue;
+				var s5 = ulong.MaxValue;
+				var s6 = ulong.MaxValue;
+				var s7 = lastMask;
+				for (var i = 0; i < txt.Length; i++)
+				{
+					var c = Unsafe.Add(ref txt0, i);
+					var h = (int)(((uint)c * 2654435769u) >> shift);
+					int rowOff;
+					while (true)
+					{
+						var kc = Unsafe.Add(ref k0, h);
+						if (kc == c) { rowOff = Unsafe.Add(ref r0, h); break; }
+						if (kc == '\0') goto Next8;
+						h = (h + 1) & tableMask;
+					}
+					ref var row0 = ref Unsafe.Add(ref peq0, rowOff);
+					StepFirst(ref s0, row0, out var carry);
+					StepMid(ref s1, Unsafe.Add(ref row0, 1), ref carry);
+					StepMid(ref s2, Unsafe.Add(ref row0, 2), ref carry);
+					StepMid(ref s3, Unsafe.Add(ref row0, 3), ref carry);
+					StepMid(ref s4, Unsafe.Add(ref row0, 4), ref carry);
+					StepMid(ref s5, Unsafe.Add(ref row0, 5), ref carry);
+					StepMid(ref s6, Unsafe.Add(ref row0, 6), ref carry);
+					StepLast(ref s7, Unsafe.Add(ref row0, 7), carry);
+				Next8:;
+				}
+				return BitOperations.PopCount(~s0) + BitOperations.PopCount(~s1)
+					+ BitOperations.PopCount(~s2) + BitOperations.PopCount(~s3)
+					+ BitOperations.PopCount(~s4) + BitOperations.PopCount(~s5)
+					+ BitOperations.PopCount(~s6) + BitOperations.PopCount(~s7 & lastMask);
+			}
+			default:
+			{
+				var sSpan = scratch.State.AsSpan(0, blocks);
+				sSpan.Fill(ulong.MaxValue);
+				sSpan[blocks - 1] = lastMask;
+				ref var s0 = ref MemoryMarshal.GetReference(sSpan);
+				for (var i = 0; i < txt.Length; i++)
+				{
+					var c = Unsafe.Add(ref txt0, i);
+					var h = (int)(((uint)c * 2654435769u) >> shift);
+					int rowOff;
+					while (true)
+					{
+						var kc = Unsafe.Add(ref k0, h);
+						if (kc == c) { rowOff = Unsafe.Add(ref r0, h); break; }
+						if (kc == '\0') goto NextMultiChar;
+						h = (h + 1) & tableMask;
+					}
+					ref var row0 = ref Unsafe.Add(ref peq0, rowOff);
+					ulong carry = 0;
+					for (var k = 0; k < blocks; k++)
+						StepMid(ref Unsafe.Add(ref s0, k), Unsafe.Add(ref row0, k), ref carry);
+				NextMultiChar:;
+				}
+				return CountZeroBits(sSpan, lastMask);
 			}
 		}
-		return CountZeroBits(s, lastMask);
 	}
 
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	static void StepFirst(ref ulong s, ulong m, out ulong carry)
+	{
+		var sk = s;
+		var u = sk & m;
+		unchecked
+		{
+			var sum = sk + u;
+			carry = (u | (sk & ~sum)) >>> 63;
+			s = sum | (sk - u);
+		}
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	static void StepMid(ref ulong s, ulong m, ref ulong carry)
+	{
+		var sk = s;
+		var u = sk & m;
+		unchecked
+		{
+			var sum = sk + u + carry;
+			carry = (u | (sk & ~sum)) >>> 63;
+			s = sum | (sk - u);
+		}
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	static void StepLast(ref ulong s, ulong m, ulong carry)
+	{
+		var sk = s;
+		var u = sk & m;
+		unchecked
+		{
+			var sum = sk + u + carry;
+			s = sum | (sk - u);
+		}
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	internal static ulong LastBlockMask(int length)
 	{
 		var rem = length & 63;
 		return rem == 0 ? ulong.MaxValue : (1UL << rem) - 1;
 	}
 
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	internal static int CountZeroBits(ReadOnlySpan<ulong> s, ulong lastMask)
 	{
 		var zeros = 0;
@@ -165,6 +564,40 @@ public static class TokenSort
 			zeros += BitOperations.PopCount(~s[k]);
 		zeros += BitOperations.PopCount(~s[^1] & lastMask);
 		return zeros;
+	}
+
+	internal sealed class PairScratch
+	{
+		public readonly Normalizer NormA = new();
+		public readonly Normalizer NormB = new();
+		public char[] Keys = new char[256];
+		public int[] Rows = new int[256];
+		public ulong[] Peq = new ulong[256];
+		public ulong[] State = new ulong[16];
+
+		public void EnsureHash(int size)
+		{
+			if (Keys.Length < size)
+			{
+				Keys = new char[size];
+				Rows = new int[size];
+			}
+		}
+
+		public void EnsureState(int blocks)
+		{
+			if (State.Length < blocks) State = new ulong[Math.Max(blocks, State.Length * 2)];
+		}
+
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		public ulong[] GrowPeq(int required)
+		{
+			var next = Math.Max((long)required, (long)Peq.Length * 2);
+			var newLen = (int)Math.Min(next, Array.MaxLength);
+			if (newLen < required) newLen = required;
+			Array.Resize(ref Peq, newLen);
+			return Peq;
+		}
 	}
 }
 
