@@ -1,4 +1,6 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace TokenSortMatch;
 
@@ -171,75 +173,192 @@ public static class TokenSort
 /// </summary>
 internal sealed class Normalizer
 {
+	readonly struct Token(ulong prefix, int start, int len)
+	{
+		public readonly ulong Prefix = prefix;
+		public readonly int Start = start;
+		public readonly int Len = len;
+	}
+
 	char[] _mapped = new char[128];
-	int[] _tokStart = new int[65];
-	int[] _tokLen = new int[65];
+	Token[] _tokens = new Token[65];
 
 	/// <summary>Normalized output; valid for the length returned by <see cref="Normalize"/>.</summary>
 	public char[] Buffer = new char[128];
+
+	void Grow(int len)
+	{
+		var cap = Math.Max(len, _mapped.Length * 2);
+		_mapped = new char[cap];
+		Buffer = new char[cap];
+		_tokens = new Token[cap / 2 + 1];
+	}
+
+	/// <summary>
+	/// Fused char-map + tokenize + ordinal token sort into <see cref="_mapped"/> and
+	/// <see cref="_tokens"/>. Returns the token count.
+	/// </summary>
+	int TokenizeAndSort(string s)
+	{
+		var len = s.Length;
+		if (len == 0) return 0;
+		if (_mapped.Length < len) Grow(len);
+
+		ref var s0 = ref MemoryMarshal.GetReference(s.AsSpan());
+		ref var map0 = ref MemoryMarshal.GetArrayDataReference(_mapped);
+		ref var tab0 = ref MemoryMarshal.GetArrayDataReference(TokenSort.MapChar);
+		ref var tok0 = ref MemoryMarshal.GetArrayDataReference(_tokens);
+
+		var ntok = 0;
+		var i = 0;
+		while (i < len)
+		{
+			var ch = Unsafe.Add(ref tab0, Unsafe.Add(ref s0, i));
+			if (ch == ' ') { i++; continue; }
+			var start = i;
+			Unsafe.Add(ref map0, i) = ch;
+			var prefix = (ulong)ch << 48;
+			i++;
+			if (i < len)
+			{
+				ch = Unsafe.Add(ref tab0, Unsafe.Add(ref s0, i));
+				if (ch != ' ')
+				{
+					Unsafe.Add(ref map0, i) = ch;
+					prefix |= (ulong)ch << 32;
+					i++;
+					if (i < len)
+					{
+						ch = Unsafe.Add(ref tab0, Unsafe.Add(ref s0, i));
+						if (ch != ' ')
+						{
+							Unsafe.Add(ref map0, i) = ch;
+							prefix |= (ulong)ch << 16;
+							i++;
+							if (i < len)
+							{
+								ch = Unsafe.Add(ref tab0, Unsafe.Add(ref s0, i));
+								if (ch != ' ')
+								{
+									Unsafe.Add(ref map0, i) = ch;
+									prefix |= ch;
+									i++;
+									while (i < len)
+									{
+										ch = Unsafe.Add(ref tab0, Unsafe.Add(ref s0, i));
+										if (ch == ' ') break;
+										Unsafe.Add(ref map0, i) = ch;
+										i++;
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			Unsafe.Add(ref tok0, ntok++) = new Token(prefix, start, i - start);
+			i++;
+		}
+		if (ntok <= 1) return ntok;
+
+		// Sort tokens ordinally. Every token char is a letter/digit (>= '0' > 0), so zero-padded
+		// 4-char Prefix resolves >99% of comparisons with a single ulong compare; only tokens
+		// sharing a 4-char prefix compare their tails. Shell sort (Knuth gaps) avoids O(n^2) on
+		// long multi-word strings while keeping straight insertion sort for <= 16 tokens.
+		var span = _mapped.AsSpan();
+		var gap = 1;
+		if (ntok > 16)
+		{
+			while (gap < ntok / 3) gap = gap * 3 + 1;
+		}
+		for (; gap >= 1; gap /= 3)
+		{
+			for (var k = gap; k < ntok; k++)
+			{
+				var tk = Unsafe.Add(ref tok0, k);
+				var kPrefix = tk.Prefix;
+				var ks = tk.Start;
+				var kl = tk.Len;
+				var j = k - gap;
+				while (j >= 0)
+				{
+					var tj = Unsafe.Add(ref tok0, j);
+					if (tj.Prefix < kPrefix) break;
+					if (tj.Prefix == kPrefix)
+					{
+						if (tj.Len <= 4) break;
+						if (kl > 4 && span.Slice(tj.Start + 4, tj.Len - 4)
+							.SequenceCompareTo(span.Slice(ks + 4, kl - 4)) <= 0)
+							break;
+					}
+					Unsafe.Add(ref tok0, j + gap) = tj;
+					j -= gap;
+				}
+				Unsafe.Add(ref tok0, j + gap) = tk;
+			}
+		}
+		return ntok;
+	}
 
 	/// <summary>Writes the normalized form of <paramref name="s"/> into <see cref="Buffer"/>.</summary>
 	/// <returns>The normalized length (0 for strings with no letter/digit tokens).</returns>
 	public int Normalize(string s)
 	{
-		var len = s.Length;
-		if (len == 0) return 0;
-		if (_mapped.Length < len)
-		{
-			var cap = Math.Max(len, _mapped.Length * 2);
-			_mapped = new char[cap];
-			Buffer = new char[cap];
-			_tokStart = new int[cap / 2 + 1];
-			_tokLen = new int[cap / 2 + 1];
-		}
-		var mapped = _mapped;
-		var table = TokenSort.MapChar;
-		for (var i = 0; i < len; i++)
-			mapped[i] = table[s[i]];
-
-		var tokStart = _tokStart;
-		var tokLen = _tokLen;
-		var ntok = 0;
-		for (var i = 0; i < len;)
-		{
-			while (i < len && mapped[i] == ' ') i++;
-			var start = i;
-			while (i < len && mapped[i] != ' ') i++;
-			if (i > start)
-			{
-				tokStart[ntok] = start;
-				tokLen[ntok] = i - start;
-				ntok++;
-			}
-		}
+		var ntok = TokenizeAndSort(s);
 		if (ntok == 0) return 0;
 
-		// Insertion sort of token spans; SequenceCompareTo matches StringComparer.Ordinal.
-		var span = mapped.AsSpan();
+		ref var map0 = ref MemoryMarshal.GetArrayDataReference(_mapped);
+		ref var dest0 = ref MemoryMarshal.GetArrayDataReference(Buffer);
+		ref var tok0 = ref MemoryMarshal.GetArrayDataReference(_tokens);
+
+		var t0 = tok0;
+		var pos = t0.Len;
+		Unsafe.CopyBlockUnaligned(
+			ref Unsafe.As<char, byte>(ref dest0),
+			ref Unsafe.As<char, byte>(ref Unsafe.Add(ref map0, t0.Start)),
+			(uint)(pos << 1));
+
 		for (var k = 1; k < ntok; k++)
 		{
-			var ks = tokStart[k];
-			var kl = tokLen[k];
-			var j = k - 1;
-			while (j >= 0 && span.Slice(tokStart[j], tokLen[j]).SequenceCompareTo(span.Slice(ks, kl)) > 0)
-			{
-				tokStart[j + 1] = tokStart[j];
-				tokLen[j + 1] = tokLen[j];
-				j--;
-			}
-			tokStart[j + 1] = ks;
-			tokLen[j + 1] = kl;
+			Unsafe.Add(ref dest0, pos++) = ' ';
+			var tk = Unsafe.Add(ref tok0, k);
+			var tlen = tk.Len;
+			Unsafe.CopyBlockUnaligned(
+				ref Unsafe.As<char, byte>(ref Unsafe.Add(ref dest0, pos)),
+				ref Unsafe.As<char, byte>(ref Unsafe.Add(ref map0, tk.Start)),
+				(uint)(tlen << 1));
+			pos += tlen;
 		}
+		return pos;
+	}
 
-		var dest = Buffer;
+	/// <summary>
+	/// Normalizes <paramref name="s"/> directly into global alphabet <paramref name="codes"/>
+	/// via <paramref name="charIdx"/>, skipping the intermediate <see cref="Buffer"/> pass.
+	/// </summary>
+	public int NormalizeToCodes(string s, ushort[] charIdx, ref int[] codes)
+	{
+		var ntok = TokenizeAndSort(s);
+		if (ntok == 0) return 0;
+
+		if (codes.Length < s.Length)
+			codes = new int[Math.Max(s.Length, codes.Length * 2)];
+
+		ref var map0 = ref MemoryMarshal.GetArrayDataReference(_mapped);
+		ref var tok0 = ref MemoryMarshal.GetArrayDataReference(_tokens);
+		ref var idx0 = ref MemoryMarshal.GetArrayDataReference(charIdx);
+		ref var dst0 = ref MemoryMarshal.GetArrayDataReference(codes);
+		int spaceCode = Unsafe.Add(ref idx0, ' ');
+
 		var pos = 0;
 		for (var k = 0; k < ntok; k++)
 		{
-			if (pos > 0) dest[pos++] = ' ';
-			var st = tokStart[k];
-			var end = st + tokLen[k];
+			if (k > 0) Unsafe.Add(ref dst0, pos++) = spaceCode;
+			var tk = Unsafe.Add(ref tok0, k);
+			var st = tk.Start;
+			var end = st + tk.Len;
 			for (var i = st; i < end; i++)
-				dest[pos++] = mapped[i];
+				Unsafe.Add(ref dst0, pos++) = Unsafe.Add(ref idx0, Unsafe.Add(ref map0, i));
 		}
 		return pos;
 	}
