@@ -7,17 +7,18 @@ brute force), on byte-identical datasets committed under `bench/data/`. The orig
 FuzzySharp package is not a like-for-like baseline: its `PreprocessMode.Full` removes
 non-ASCII letters, so on these Cyrillic datasets it would score different strings.
 
-All commands run from the repo root.
+Run these commands from the repo root. The examples use `net10.0` to match the
+results below. With the .NET 11 SDK or newer, use `-f net11.0` to run on .NET 11.
 
 ```bash
 # (Re)generate datasets + golden scores (deterministic, seed 2026)
-dotnet run --project bench/TokenSortMatch.Benchmarks -c Release -- dump
+dotnet run --project bench/TokenSortMatch.Benchmarks -c Release -f net10.0 -- dump
 
 # .NET quick pass (Stopwatch, best run within a 3 s budget)
-dotnet run --project bench/TokenSortMatch.Benchmarks -c Release -- quick
+dotnet run --project bench/TokenSortMatch.Benchmarks -c Release -f net10.0 -- quick
 
 # .NET rigorous pass (BenchmarkDotNet)
-dotnet run --project bench/TokenSortMatch.Benchmarks -c Release
+dotnet run --project bench/TokenSortMatch.Benchmarks -c Release -f net10.0
 
 # RapidFuzz counterpart (also verifies score equivalence)
 uv run bench/rapidfuzz_bench.py

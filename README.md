@@ -2,13 +2,16 @@
 
 Fast token-sort fuzzy best-matching for .NET. Zero dependencies.
 
+The library targets `net8.0`, `net9.0`, `net10.0` and `net11.0`. Use the .NET 11 SDK
+or newer to build, test and pack all four targets. The .NET 10 SDK builds the first three.
+
 Scores are **bit-identical** to RapidFuzz's
 `fuzz.token_sort_ratio(a, b, processor=utils.default_process)` with banker's rounding
 (apart from a few character classes, see [Compatibility](#compatibility)) — verified by
 a randomized oracle test suite and a RapidFuzz cross-check — while batch matching runs
 **~7-10× faster than RapidFuzz's native `cdist`** on short items (~7.7× on long ones)
 and ~50-450× faster than per-pair Raffinert.FuzzySharp, under plain AVX2
-([benchmarks](https://github.com/InvincibleDude/TokenSortMatch/blob/main/bench/README.md)),
+([.NET 10 benchmarks](https://github.com/InvincibleDude/TokenSortMatch/blob/main/bench/README.md)),
 via:
 
 - transposed pattern bitmasks + bit-parallel LCS (Hyyrö 2004) in length-bucketed
