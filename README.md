@@ -59,6 +59,32 @@ Semantics:
   groups whose lengths cannot reach the threshold. The `Span<int>` overload allocates
   nothing; it writes the first `Count` entries.
 
+## Raw byte Levenshtein distance
+
+Use `ByteLevenshtein` when you want an edit count instead of a token-sort score.
+An insertion, deletion or substitution costs **one byte edit**. Identical inputs
+have distance 0, including two empty inputs. Case, punctuation, token order and
+embedded zero bytes are preserved. `TokenSort` and `TokenSortIndex` are unchanged.
+
+```csharp
+using TokenSortMatch;
+
+int edits = ByteLevenshtein.Distance("cat"u8, "cut"u8); // 1
+byte[][] words = ["cat"u8.ToArray(), "cut"u8.ToArray(), "cute"u8.ToArray()];
+var index = new ByteLevenshtein(words);
+int[] row = index.DistanceAll("cat"u8);  // [0, 1, 2], in input order
+Span<int> buffer = stackalloc int[index.Count];
+index.DistanceAll("cut"u8, buffer);      // [1, 0, 1]
+int[] pairs = ByteLevenshtein.AllPairs(words); // [1, 2, 1] for (0,1), (0,2), (1,2)
+```
+
+Inputs are bytes, not Unicode characters. For UTF-8 use `u8` literals or
+`Encoding.UTF8.GetBytes(text)`. For example, `"é"u8` is two bytes, so its distance
+to the empty input is 2. The index snapshots its inputs and can be reused across
+threads. The buffer overload writes only the first `Count` entries. `AllPairs`
+builds one index and returns all `n * (n - 1) / 2` distances in increasing `i`,
+then increasing `j` for `i < j`. Both batch operations run on the calling thread.
+
 ## Compatibility
 
 - **RapidFuzz** `token_sort_ratio` + `default_process`: identical, except that characters

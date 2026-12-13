@@ -27,7 +27,7 @@ public readonly record struct BestMatch(int ItemIndex, int Score);
 ///
 /// Instances are immutable and safe for concurrent use.
 /// </summary>
-public sealed class TokenSortIndex
+public sealed partial class TokenSortIndex
 {
 	readonly int[] _sortedToOriginal;
 	readonly ushort[] _charIdx;      // char -> global alphabet code; 0 = in no item
@@ -38,6 +38,7 @@ public sealed class TokenSortIndex
 	readonly LongItem[] _longItems;  // normalized length > 64, scalar fallback path
 	readonly LongGroup[] _longGroups; // normalized length > 64, 4 or 8 ulong lanes per pass
 	readonly int _longLanes;
+	readonly int _longStart;
 	readonly int _maxBlocks;
 
 	static bool UseVector512 =>
@@ -122,12 +123,15 @@ public sealed class TokenSortIndex
 	/// <exception cref="ArgumentNullException"><paramref name="items"/> is null.</exception>
 	/// <exception cref="ArgumentException">An element of <paramref name="items"/> is null.</exception>
 	public TokenSortIndex(IReadOnlyList<string> items)
+		: this(NormalizeItems(items, out var maxLength), maxLength, 65536) { }
+
+	static string[] NormalizeItems(IReadOnlyList<string> items, out int maxItemLen)
 	{
 		ArgumentNullException.ThrowIfNull(items);
-		var n = Count = items.Count;
+		var n = items.Count;
 		var rawNorm = new string[n];
 		var normalizer = new Normalizer();
-		var maxItemLen = 0;
+		maxItemLen = 0;
 		for (var i = 0; i < n; i++)
 		{
 			var s = items[i];
@@ -137,7 +141,13 @@ public sealed class TokenSortIndex
 			rawNorm[i] = len == 0 ? string.Empty : new string(normalizer.Buffer, 0, len);
 			if (len > maxItemLen) maxItemLen = len;
 		}
+		return rawNorm;
+	}
 
+	// Both metrics use the same sorted pattern masks. Only the input mapping differs.
+	internal TokenSortIndex(string[] rawNorm, int maxItemLen, int alphabetSize)
+	{
+		var n = Count = rawNorm.Length;
 		// Stable sort by normalized length (equal lengths preserve original order).
 		int[] order;
 		string[] itemsNorm;
@@ -183,8 +193,9 @@ public sealed class TokenSortIndex
 		while (bpStart < n && itemsNorm[bpStart].Length == 0) bpStart++;
 		var bpEnd = bpStart;
 		while (bpEnd < n && itemsNorm[bpEnd].Length <= 64) bpEnd++;
+		_longStart = bpEnd;
 
-		_charIdx = new ushort[65536];
+		_charIdx = new ushort[alphabetSize];
 		var alpha = 1;
 		for (var t = bpStart; t < n; t++)
 			foreach (var c in itemsNorm[t])
