@@ -227,6 +227,21 @@ public class TokenSortIndexTests
 		Assert.InRange(match.Value.ItemIndex, 0, 1);
 	}
 
+	[Theory]
+	[InlineData(2048)]
+	[InlineData(2049)]
+	public void Scores_at_and_just_past_the_segment_capacity(int count)
+	{
+		// 31 letters plus the reserved zero row fill 65,536 cells at width 2,048.
+		var items = Enumerable.Range(0, count).Select(i => new string((char)('а' + i % 31), 8)).ToArray();
+		var index = new TokenSortIndex(items);
+		foreach (var query in new[] { items[30], items[^1] })
+		{
+			Assert.Equal(items.Select(s => TokenSort.Ratio(query, s)), index.ScoreAll(query, 0));
+			Assert.Equal(100, index.FindBest(query, 100)?.Score);
+		}
+	}
+
 	[Fact]
 	public void Threshold_extremes()
 	{

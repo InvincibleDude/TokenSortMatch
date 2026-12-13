@@ -304,6 +304,29 @@ public sealed class TokenSortIndex
 			groupMaxLen[g] = mx;
 		}
 
+		return new Bucket<T>
+		{
+			Segments = BuildSegments<T>(itemsNorm, start, end, alpha, width, lanes),
+			LenMaskCol = lenMaskCol,
+			ItemLenCol = itemLenCol,
+			GroupMinLen = groupMinLen,
+			GroupMaxLen = groupMaxLen,
+			SortedBase = start,
+			MinLen = end > start ? itemsNorm[start].Length : int.MaxValue,
+			MaxLen = end > start ? itemsNorm[end - 1].Length : -1,
+		};
+	}
+
+	Segment<T>[] BuildSegments<T>(string[] itemsNorm, int start, int end, int alpha, int width, int lanes)
+		where T : unmanaged, IBinaryInteger<T>
+	{
+		if (width == 0) return [];
+		// The global alphabet includes the zero row and bounds every local alphabet.
+		// If it fits, skip both passes that count new characters in each group.
+		if ((long)alpha * width <= SegmentCells)
+			return [BuildSegment<T>(itemsNorm, start, end, 0, width, alpha)];
+
+		var groups = width / lanes;
 		// Grow each segment one lane group at a time while rows x width stays within
 		// SegmentCells; rows = 1 (the zero row) + distinct characters in the segment.
 		var segments = new List<Segment<T>>();
@@ -343,20 +366,8 @@ public sealed class TokenSortIndex
 					}
 				}
 		}
-		if (groups > 0)
-			segments.Add(BuildSegment<T>(itemsNorm, start, end, first * lanes, width, alpha));
-
-		return new Bucket<T>
-		{
-			Segments = [.. segments],
-			LenMaskCol = lenMaskCol,
-			ItemLenCol = itemLenCol,
-			GroupMinLen = groupMinLen,
-			GroupMaxLen = groupMaxLen,
-			SortedBase = start,
-			MinLen = end > start ? itemsNorm[start].Length : int.MaxValue,
-			MaxLen = end > start ? itemsNorm[end - 1].Length : -1,
-		};
+		segments.Add(BuildSegment<T>(itemsNorm, start, end, first * lanes, width, alpha));
+		return [.. segments];
 	}
 
 	/// <summary>
