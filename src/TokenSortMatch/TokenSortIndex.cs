@@ -411,7 +411,8 @@ public sealed partial class TokenSortIndex
 
 	/// <summary>
 	/// Numbers the distinct characters of sorted items [start, end) as pre-multiplied table
-	/// offsets <c>row * stride</c> (0 for absent characters). Returns the offset map and row count.
+	/// offsets <c>row * stride</c> (0 for absent characters). Once all global codes have
+	/// a row, scanning the remaining characters cannot add any entries.
 	/// </summary>
 	(ushort[] LocalOffset, int Rows) LocalAlphabetUShort(string[] itemsNorm, int start, int end, int alpha, int stride)
 	{
@@ -432,7 +433,7 @@ public sealed partial class TokenSortIndex
 				{
 					off = checked((ushort)nextOff);
 					nextOff += stride;
-					rows++;
+					if (++rows == alpha) return (localOffset, rows);
 				}
 			}
 		return (localOffset, rows);
@@ -451,7 +452,7 @@ public sealed partial class TokenSortIndex
 				{
 					off = nextOff;
 					nextOff = checked(nextOff + stride);
-					rows++;
+					if (++rows == alpha) return (localOffset, rows);
 				}
 			}
 		return (localOffset, rows);

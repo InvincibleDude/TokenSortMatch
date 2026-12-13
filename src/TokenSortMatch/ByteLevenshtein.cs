@@ -78,26 +78,28 @@ public sealed class ByteLevenshtein
 
 public sealed partial class TokenSortIndex
 {
-	// In sorted order every query takes only the preceding patterns. This keeps the shorter
-	// operand in the bit masks. Scatter back to the caller's original i < j triangle.
+	// Earlier buckets supply the patterns. Inside a single-word bucket the lane width
+	// is fixed, so use the shorter item as the query and scan the suffix instead.
+	// Long groups still take a prefix to keep the number of blocks small.
 	internal void BytePairs(IReadOnlyList<byte[]> items, Span<int> distances)
 	{
-		for (var i = 1; i < Count; i++)
+		if (Count < 2) return;
+		for (var i = 0; i < Count; i++)
 			ByteDistances(items[_sortedToOriginal[i]], distances, i);
 	}
 
 	readonly ref struct DistanceWriter(Span<int> distances, int count, int query)
 	{
 		readonly Span<int> _distances = distances;
+		readonly int _rowOffset = query < 0 ? 0 : RowOffset(query, count);
+
+		// Add the larger original index to get the position in the i < j triangle.
+		static int RowOffset(int i, int n) => (int)(((long)i * (2 * n - i - 1)) >> 1) - i - 1;
 
 		public void Write(int item, int distance)
 		{
 			if (query >= 0)
-			{
-				var j = query;
-				if (item > j) (item, j) = (j, item);
-				item = (int)(((long)item * (2 * count - item - 1)) >> 1) + (j - item - 1);
-			}
+				item = item > query ? _rowOffset + item : RowOffset(item, count) + query;
 			_distances[item] = distance;
 		}
 	}
@@ -109,28 +111,41 @@ public sealed partial class TokenSortIndex
 		return worker.Codes.AsSpan(0, length);
 	}
 
-	internal void ByteDistances(ReadOnlySpan<byte> query, Span<int> distances, int take)
+	// Count denotes an independent query against the entire index.
+	internal void ByteDistances(ReadOnlySpan<byte> query, Span<int> distances, int sortedQuery)
 	{
-		var output = new DistanceWriter(distances, Count, take == Count ? -1 : _sortedToOriginal[take]);
-		for (var i = 0; i < Math.Min(take, _b8.SortedBase); i++)
+		var output = new DistanceWriter(distances, Count, sortedQuery == Count ? -1 : _sortedToOriginal[sortedQuery]);
+		for (var i = 0; i < Math.Min(sortedQuery, _b8.SortedBase); i++)
 			output.Write(_sortedToOriginal[i], query.Length);
 		// Clip each bucket at its real end so the result loop never sees pad lanes.
-		if (_b8.SortedBase < Math.Min(take, _longStart))
+		if (_b8.SortedBase <= sortedQuery && _b8.SortedBase < _longStart)
 		{
 			var offsets = ByteOffsets(query.Length);
-			ByteBucket(_b8, query, offsets, Math.Min(take, _b16.SortedBase), output);
-			ByteBucket(_b16, query, offsets, Math.Min(take, _b32.SortedBase), output);
-			ByteBucket(_b32, query, offsets, Math.Min(take, _b64.SortedBase), output);
-			ByteBucket(_b64, query, offsets, Math.Min(take, _longStart), output);
+			if (_b8.SortedBase < _b16.SortedBase) ByteBucket(_b8, query, offsets, sortedQuery, _b16.SortedBase, output);
+			if (_b16.SortedBase < _b32.SortedBase) ByteBucket(_b16, query, offsets, sortedQuery, _b32.SortedBase, output);
+			if (_b32.SortedBase < _b64.SortedBase) ByteBucket(_b32, query, offsets, sortedQuery, _b64.SortedBase, output);
+			if (_b64.SortedBase < _longStart) ByteBucket(_b64, query, offsets, sortedQuery, _longStart, output);
 		}
 
-		var left = take - _longStart;
+		var left = sortedQuery - _longStart;
 		if (left <= 0) return;
 		var lanes = _longLanes;
-		var state = GetWorker().Blocks(2 * _maxBlocks * lanes);
-		foreach (var group in _longGroups)
+		// All two-block groups come first. Only the last group of a batch can be partial.
+		var batch = TwoBlockBatchSize;
+		var first = 0;
+		while (Vector256.IsHardwareAccelerated && left > (batch - 1) * lanes && _longGroups[first + batch - 1].Blocks == 2)
 		{
-			var size = group.Blocks * lanes;
+			if (UseVector512) MyersTwoBlocks<Vector512<ulong>, Myers512<ulong>>(query, first, left, output);
+			else MyersTwoBlocks<Vector256<ulong>, Myers256<ulong>>(query, first, left, output);
+			first += batch;
+			if ((left -= batch * lanes) <= 0) return;
+		}
+		var state = GetWorker().Blocks(2 * _maxBlocks * lanes);
+		foreach (var group in _longGroups.AsSpan(first))
+		{
+			// A partial prefix can stop before the longest lane in this group.
+			var blocks = left < lanes ? (group.Lengths[left - 1] + 63) >> 6 : group.Blocks;
+			var size = blocks * lanes;
 			var p = state.AsSpan(0, size);
 			var m = state.AsSpan(size, size);
 			if (UseVector512) MyersBlocks<Vector512<ulong>, Myers512<ulong>>(query, group, p, m);
@@ -151,26 +166,31 @@ public sealed partial class TokenSortIndex
 		}
 	}
 
-	void ByteBucket<T>(Bucket<T> bucket, ReadOnlySpan<byte> query, Span<int> offsets, int take, DistanceWriter output)
+	void ByteBucket<T>(Bucket<T> bucket, ReadOnlySpan<byte> query, Span<int> offsets, int sortedQuery, int bucketEnd, DistanceWriter output)
 		where T : unmanaged, IBinaryInteger<T>
 	{
-		var end = take - bucket.SortedBase;
-		if (end <= 0) return;
+		var end = bucketEnd - bucket.SortedBase;
+		var skip = sortedQuery < bucketEnd ? sortedQuery - bucket.SortedBase + 1 : 0;
+		if (sortedQuery < bucket.SortedBase || skip >= end) return;
 		var lanes = UseVector512 ? Vector512<T>.Count : Vector256.IsHardwareAccelerated ? Vector256<T>.Count : 1;
 		var width = Vector256.IsHardwareAccelerated ? 4 * lanes : 1;
 		Span<T> p = stackalloc T[width];
 		Span<T> m = stackalloc T[width];
 		foreach (var seg in bucket.Segments)
 		{
-			if (seg.Col0 >= end) break;
+			if (seg.Col0 + seg.Width <= skip) continue;
 			// Unlike LCS, even a byte absent from this segment advances the edit matrix.
 			for (var j = 0; j < query.Length; j++) offsets[j] = seg.LocalOffset[_charIdx[query[j]]];
 			var stop = Math.Min(end, seg.Col0 + seg.Width);
-			for (var col = seg.Col0; col < stop;)
+			// Round the suffix out to full vectors without reading past the row.
+			// Prefer skipped columns on the left over an extra group at the right.
+			var begin = Math.Max(skip, seg.Col0);
+			var pad = Math.Min(begin - seg.Col0, (begin - stop) & (lanes - 1));
+			for (var col = begin; col < stop;)
 			{
-				ref var masks = ref seg.PeqT[col - seg.Col0];
-				var count = Math.Min(width, stop - col);
-				var groups = (count + lanes - 1) / lanes;
+				ref var masks = ref seg.PeqT[col - seg.Col0 - pad];
+				var count = Math.Min(width - pad, stop - col);
+				var groups = (count + pad + lanes - 1) / lanes;
 				if (UseVector512)
 					FlatBatch<T, Vector512<T>, Myers512<T>>(offsets, ref masks, p, m, groups);
 				else if (Vector256.IsHardwareAccelerated)
@@ -184,16 +204,18 @@ public sealed partial class TokenSortIndex
 
 				var liveMasks = bucket.LenMaskCol.AsSpan(col, count);
 				var order = _sortedToOriginal.AsSpan(bucket.SortedBase + col, count);
-				var plusBits = p[..count];
-				var minusBits = m[..count];
+				var plusBits = p.Slice(pad, count);
+				var minusBits = m.Slice(pad, count);
 				for (var lane = 0; lane < count; lane++)
 				{
+					// m starts at zero and can only gain bits from eq, so it has no pad bits.
 					var live = liveMasks[lane];
 					var delta = int.CreateTruncating(T.PopCount(plusBits[lane] & live))
-						- int.CreateTruncating(T.PopCount(minusBits[lane] & live));
+						- int.CreateTruncating(T.PopCount(minusBits[lane]));
 					output.Write(order[lane], query.Length + delta);
 				}
 				col += count;
+				pad = 0;
 			}
 		}
 	}
@@ -230,6 +252,25 @@ public sealed partial class TokenSortIndex
 
 	internal static int ByteDistance(ReadOnlySpan<byte> pattern, ReadOnlySpan<byte> text)
 	{
+		if (pattern.Length > 64) return ByteDistanceBlocks(pattern, text);
+
+		// With one word per byte we can index directly and skip both offset tables.
+		var masks = GetWorker().Blocks(256).AsSpan(0, 256);
+		masks.Clear();
+		for (var i = 0; i < pattern.Length; i++) masks[pattern[i]] |= 1UL << i;
+		var p = ulong.MaxValue;
+		ulong m = 0;
+		foreach (var b in text)
+		{
+			ulong hp = 0, hm = 0;
+			ScalarStep(ref p, ref m, masks[b], ref hp, ref hm);
+		}
+		var live = TokenSort.LastBlockMask(pattern.Length);
+		return text.Length + BitOperations.PopCount(p & live) - BitOperations.PopCount(m);
+	}
+
+	static int ByteDistanceBlocks(ReadOnlySpan<byte> pattern, ReadOnlySpan<byte> text)
+	{
 		var blocks = 1 + ((pattern.Length - 1) >> 6);
 		Span<int> rows = stackalloc int[256];
 		rows.Clear();
@@ -260,7 +301,7 @@ public sealed partial class TokenSortIndex
 		for (var i = lane; i < last; i += lanes)
 			distance += BitOperations.PopCount(p[i]) - BitOperations.PopCount(m[i]);
 		var mask = TokenSort.LastBlockMask(length);
-		return distance + BitOperations.PopCount(p[last] & mask) - BitOperations.PopCount(m[last] & mask);
+		return distance + BitOperations.PopCount(p[last] & mask) - BitOperations.PopCount(m[last]);
 	}
 
 	static void MyersScalar(ReadOnlySpan<int> offsets, ReadOnlySpan<ulong> masks, Span<ulong> p, Span<ulong> m)
@@ -277,15 +318,21 @@ public sealed partial class TokenSortIndex
 		}
 		else
 		{
-			p[1..].Fill(ulong.MaxValue);
-			m[1..].Clear();
+			var last = p.Length - 1;
+			var pLast = ulong.MaxValue;
+			ulong mLast = 0;
+			p[1..last].Fill(ulong.MaxValue);
+			m[1..last].Clear();
 			foreach (var off in offsets)
 			{
 				ulong hp = 0, hm = 0;
 				ScalarStep(ref p0, ref m0, masks[off], ref hp, ref hm);
-				for (var i = 1; i < p.Length; i++)
+				for (var i = 1; i < last; i++)
 					ScalarStep(ref p[i], ref m[i], masks[off + i], ref hp, ref hm);
+				ScalarStep(ref pLast, ref mLast, masks[off + last], ref hp, ref hm);
 			}
+			p[last] = pLast;
+			m[last] = mLast;
 		}
 		p[0] = p0;
 		m[0] = m0;
@@ -311,12 +358,58 @@ public sealed partial class TokenSortIndex
 		m = x & ~shifted;
 	}
 
+	// Interleave independent two-word carry chains. A third group spills on AVX2.
+	static int TwoBlockBatchSize => UseVector512 ? 3 : 2;
+
+	void MyersTwoBlocks<TVector, TKernel>(ReadOnlySpan<byte> query, int first, int left, DistanceWriter output)
+		where TVector : unmanaged where TKernel : struct, IMyers<ulong, TVector>
+	{
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static void Step(LongGroup group, int code, ref TVector p, ref TVector m, ref TVector pHi, ref TVector mHi)
+		{
+			ref var row = ref group.PeqT[group.LocalOffset[code]];
+			TVector hp = default, hm = default;
+			TKernel.Step(ref p, ref m, ref row, 0, ref hp, ref hm);
+			TKernel.Step(ref pHi, ref mHi, ref row, 1, ref hp, ref hm);
+		}
+
+		var batch = TwoBlockBatchSize;
+		var a = _longGroups[first];
+		var b = _longGroups[first + 1];
+		var c = UseVector512 ? _longGroups[first + 2] : null;
+		TVector p0 = TKernel.Ones, p1 = TKernel.Ones, p2 = TKernel.Ones;
+		TVector p3 = TKernel.Ones, p4 = TKernel.Ones, p5 = TKernel.Ones;
+		TVector m0 = default, m1 = default, m2 = default, m3 = default, m4 = default, m5 = default;
+		foreach (var ch in query)
+		{
+			var code = _charIdx[ch];
+			Step(a, code, ref p0, ref m0, ref p1, ref m1);
+			Step(b, code, ref p2, ref m2, ref p3, ref m3);
+			if (UseVector512) Step(c!, code, ref p4, ref m4, ref p5, ref m5);
+		}
+		Span<TVector> ps = stackalloc TVector[batch * 2];
+		Span<TVector> ms = stackalloc TVector[batch * 2];
+		ps[0] = p0; ps[1] = p1; ps[2] = p2; ps[3] = p3;
+		ms[0] = m0; ms[1] = m1; ms[2] = m2; ms[3] = m3;
+		if (UseVector512) { ps[4] = p4; ps[5] = p5; ms[4] = m4; ms[5] = m5; }
+		var plus = MemoryMarshal.Cast<TVector, ulong>(ps);
+		var minus = MemoryMarshal.Cast<TVector, ulong>(ms);
+		var lanes = _longLanes;
+		for (var j = 0; j < batch; j++, left -= lanes)
+		{
+			var group = _longGroups[first + j];
+			for (var lane = 0; lane < Math.Min(lanes, left); lane++)
+				output.Write(group.OriginalIndex[lane],
+					Finish(plus, minus, j * 2 * lanes + lane, lanes, group.Lengths[lane], query.Length));
+		}
+	}
+
 	void MyersBlocks<TVector, TKernel>(ReadOnlySpan<byte> query, LongGroup group, Span<ulong> p, Span<ulong> m)
 		where TVector : unmanaged where TKernel : struct, IMyers<ulong, TVector>
 	{
 		var pv = MemoryMarshal.Cast<ulong, TVector>(p);
 		var mv = MemoryMarshal.Cast<ulong, TVector>(m);
-		var blocks = group.Blocks;
+		var blocks = pv.Length;
 		// Long groups always have at least two blocks. Keep the first and last in
 		// registers so their unused input and output carries disappear. AVX2 has
 		// room for four block states before spilling, AVX-512 for at least eight.

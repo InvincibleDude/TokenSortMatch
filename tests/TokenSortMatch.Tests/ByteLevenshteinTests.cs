@@ -98,6 +98,22 @@ public class ByteLevenshteinTests
 	}
 
 	[Fact]
+	public void Two_block_batches_and_partial_long_groups_preserve_pair_order()
+	{
+		var random = new Random(4281);
+		var lengths = Enumerable.Range(0, 27).Select(i => 65 + i * 17 % 64)
+			.Concat([0, 64, 128, 129, 192, 257, 513]);
+		var items = lengths.Select(length =>
+		{
+			var bytes = new byte[length];
+			random.NextBytes(bytes);
+			return bytes;
+		}).ToArray();
+		random.Shuffle(items);
+		Check(items);
+	}
+
+	[Fact]
 	public void Multiple_mask_segments_and_absent_query_bytes()
 	{
 		var items = Enumerable.Range(0, 321).Select(i => new byte[] { (byte)i, (byte)(i >> 8), 0 }).ToArray();
