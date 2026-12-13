@@ -114,7 +114,19 @@ public static class TokenSort
 	internal static int ScoreFromLcs(int l1, int l2, int lcs)
 	{
 		var dist = l1 + l2 - 2 * lcs;
-		return (int)Math.Round(100 * (1 - dist / (double)(l1 + l2)));
+		return RoundScore(dist, l1 + l2);
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	static int RoundScore(int distance, int lengthSum)
+	{
+		var rounded = Math.Round(100 * (1 - distance / (double)lengthSum));
+#if NET9_0_OR_GREATER
+		// Valid scores are in [0, 100], so a saturating conversion adds only checks.
+		return double.ConvertToIntegerNative<int>(rounded);
+#else
+		return (int)rounded;
+#endif
 	}
 
 	/// <summary>
@@ -126,7 +138,7 @@ public static class TokenSort
 	internal static int UpperBoundScore(int l1, int l2)
 	{
 		var minDist = l1 >= l2 ? l1 - l2 : l2 - l1;
-		return (int)Math.Round(100 * (1 - minDist / (double)(l1 + l2)));
+		return RoundScore(minDist, l1 + l2);
 	}
 
 	/// <summary>
@@ -141,18 +153,18 @@ public static class TokenSort
 	{
 		if (b < 0) return (1, int.MaxValue);
 		if (b >= 100) return (int.MaxValue, -1);
+
+		// To round above b, 400 * min(l1, l2) must reach (2*b + 1) * (l1 + l2).
+		// Solve on each side of l1. Only a zero remainder lands on a half point
+		// and needs the original floating-point expression to decide inclusion.
 		var twoB1 = 2 * b + 1;
-		var comp = 399 - 2 * b;
-		var minL2 = (int)(((long)twoB1 * l1) / comp);
-		if (minL2 < 1) minL2 = 1;
-		while (minL2 < l1 && UpperBoundScore(l1, minL2) <= b) minL2++;
-		while (minL2 > 1 && UpperBoundScore(l1, minL2 - 1) > b) minL2--;
-		var maxCap = int.MaxValue - l1;
-		var maxL2Long = ((long)comp * l1) / twoB1;
-		var maxL2 = maxL2Long >= maxCap ? maxCap : (int)maxL2Long;
-		if (maxL2 < l1) maxL2 = l1;
-		while (maxL2 < maxCap && UpperBoundScore(l1, maxL2 + 1) > b) maxL2++;
-		while (maxL2 > l1 && UpperBoundScore(l1, maxL2) <= b) maxL2--;
+		var comp = 400 - twoB1;
+		var (lo, loRem) = Math.DivRem((long)twoB1 * l1, comp);
+		var (hi, hiRem) = Math.DivRem((long)comp * l1, twoB1);
+		var minL2 = (int)lo + 1;
+		if (loRem == 0 && UpperBoundScore(l1, (int)lo) > b) minL2--;
+		var maxL2 = (int)Math.Min(hi, int.MaxValue - l1);
+		if (hiRem == 0 && hi == maxL2 && UpperBoundScore(l1, maxL2) <= b) maxL2--;
 		return (minL2, maxL2);
 	}
 

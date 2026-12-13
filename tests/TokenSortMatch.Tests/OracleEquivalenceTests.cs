@@ -98,9 +98,9 @@ public class OracleEquivalenceTests
 			for (var lcs = 1; 2 * lcs <= total; lcs++)
 			{
 				if (400 * lcs % total != 0 || 400 * lcs / total % 2 == 0) continue; // 200·lcs/total == k + 0.5
-				// An even split (lcs below both lengths) and a contained string (lcs equals the
-				// shorter length, so the pruning bound is evaluated at the score itself).
-				foreach (var l1 in new[] { total / 2, lcs })
+				// An even split, then containment in both directions so the half point
+				// hits both the minimum and maximum eligible item length.
+				foreach (var l1 in new[] { total / 2, lcs, total - lcs })
 				{
 					var a = new string('a', lcs) + new string('x', l1 - lcs);
 					var b = new string('a', lcs) + new string('y', total - l1 - lcs);
