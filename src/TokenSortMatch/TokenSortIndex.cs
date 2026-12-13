@@ -315,6 +315,28 @@ public sealed partial class TokenSortIndex
 			groupMaxLen[g] = mx;
 		}
 
+		return new Bucket<T>
+		{
+			Segments = BuildSegments<T>(itemsNorm, start, end, alpha, lanes, width),
+			LenMaskCol = lenMaskCol,
+			ItemLenCol = itemLenCol,
+			GroupMinLen = groupMinLen,
+			GroupMaxLen = groupMaxLen,
+			SortedBase = start,
+			MinLen = end > start ? itemsNorm[start].Length : int.MaxValue,
+			MaxLen = end > start ? itemsNorm[end - 1].Length : -1,
+		};
+	}
+
+	Segment<T>[] BuildSegments<T>(string[] itemsNorm, int start, int end, int alpha, int lanes, int width)
+		where T : unmanaged, IBinaryInteger<T>
+	{
+		if (width == 0) return [];
+		// The global alphabet bounds the row count. If it fits, skip both sizing scans.
+		if ((long)alpha * width <= SegmentCells)
+			return [BuildSegment<T>(itemsNorm, start, end, 0, width, alpha)];
+
+		var groups = width / lanes;
 		// Grow each segment one lane group at a time while rows x width stays within
 		// SegmentCells; rows = 1 (the zero row) + distinct characters in the segment.
 		var segments = new List<Segment<T>>();
@@ -354,20 +376,8 @@ public sealed partial class TokenSortIndex
 					}
 				}
 		}
-		if (groups > 0)
-			segments.Add(BuildSegment<T>(itemsNorm, start, end, first * lanes, width, alpha));
-
-		return new Bucket<T>
-		{
-			Segments = [.. segments],
-			LenMaskCol = lenMaskCol,
-			ItemLenCol = itemLenCol,
-			GroupMinLen = groupMinLen,
-			GroupMaxLen = groupMaxLen,
-			SortedBase = start,
-			MinLen = end > start ? itemsNorm[start].Length : int.MaxValue,
-			MaxLen = end > start ? itemsNorm[end - 1].Length : -1,
-		};
+		segments.Add(BuildSegment<T>(itemsNorm, start, end, first * lanes, width, alpha));
+		return [.. segments];
 	}
 
 	/// <summary>
@@ -406,6 +416,12 @@ public sealed partial class TokenSortIndex
 	(ushort[] LocalOffset, int Rows) LocalAlphabetUShort(string[] itemsNorm, int start, int end, int alpha, int stride)
 	{
 		var localOffset = new ushort[alpha];
+		// A segment covering the entire index already has dense codes in first-seen order.
+		if (start == 0 && end == Count)
+		{
+			for (var code = 1; code < alpha; code++) localOffset[code] = checked((ushort)(code * stride));
+			return (localOffset, alpha);
+		}
 		var rows = 1;
 		var nextOff = stride;
 		for (var t = start; t < end; t++)

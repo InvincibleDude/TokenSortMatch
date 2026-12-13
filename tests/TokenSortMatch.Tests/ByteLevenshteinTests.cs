@@ -81,6 +81,23 @@ public class ByteLevenshteinTests
 	}
 
 	[Fact]
+	public void Reused_queries_carry_across_blocks_and_reset_after_nonempty_input()
+	{
+		var source = Enumerable.Range(0, 513).Select(i => (byte)(i % 5)).ToArray();
+		foreach (var length in new[] { 128, 129, 256, 257, 512, 513 })
+		{
+			var item = source[..length];
+			var changed = item.ToArray();
+			for (var i = 63; i < length; i += 64)
+			{
+				changed[i] = 255;
+				if (i + 1 < length) changed[i + 1] = 0;
+			}
+			Check([item, changed, [], item[1..]]);
+		}
+	}
+
+	[Fact]
 	public void Multiple_mask_segments_and_absent_query_bytes()
 	{
 		var items = Enumerable.Range(0, 321).Select(i => new byte[] { (byte)i, (byte)(i >> 8), 0 }).ToArray();
