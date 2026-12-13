@@ -109,6 +109,19 @@ public class TokenSortIndexTests
 		Assert.Equal([42, 42, 42], buffer[Items.Length..]);
 	}
 
+	[Theory]
+	[InlineData(8, 195)]
+	[InlineData(16, 99)]
+	public void ScoreAll_without_cutoff_preserves_lane_order_through_the_padded_tail(int length, int count)
+	{
+		var query = new string('a', length);
+		var items = Enumerable.Range(0, count)
+			.Select(i => query[..(i % (length + 1))].PadRight(length, 'b'))
+			.ToArray();
+		var index = new TokenSortIndex(items);
+		Assert.Equal(items.Select(s => TokenSort.Ratio(query, s)), index.ScoreAll(query, 0));
+	}
+
 	[Fact]
 	public void Empty_index_never_matches()
 	{

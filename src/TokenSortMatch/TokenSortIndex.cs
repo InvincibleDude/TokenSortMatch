@@ -3749,11 +3749,9 @@ public sealed class TokenSortIndex
 	{
 		for (var i = 0; i < count; i += 4)
 		{
-			var lcs4 = Vector128.Create(
-				(int)Unsafe.Add(ref pop8, i),
-				Unsafe.Add(ref pop8, i + 1),
-				Unsafe.Add(ref pop8, i + 2),
-				Unsafe.Add(ref pop8, i + 3));
+			// Widen only the low four lanes. A full vector load would overread the last group.
+			var packed = Unsafe.ReadUnaligned<uint>(ref Unsafe.As<sbyte, byte>(ref Unsafe.Add(ref pop8, i)));
+			var lcs4 = Sse41.ConvertToVector128Int32(Vector128.CreateScalarUnsafe(packed).AsSByte());
 			WriteScores4(lcs4, ref Unsafe.Add(ref itemLen, i), ref Unsafe.Add(ref origIdx, i), ref scores0, l1);
 		}
 	}
@@ -3763,11 +3761,8 @@ public sealed class TokenSortIndex
 	{
 		for (var i = 0; i < count; i += 4)
 		{
-			var lcs4 = Vector128.Create(
-				(int)Unsafe.Add(ref pop16, i),
-				Unsafe.Add(ref pop16, i + 1),
-				Unsafe.Add(ref pop16, i + 2),
-				Unsafe.Add(ref pop16, i + 3));
+			var packed = Vector64.LoadUnsafe(ref pop16, (nuint)i);
+			var lcs4 = Sse41.ConvertToVector128Int32(packed.ToVector128Unsafe());
 			WriteScores4(lcs4, ref Unsafe.Add(ref itemLen, i), ref Unsafe.Add(ref origIdx, i), ref scores0, l1);
 		}
 	}
